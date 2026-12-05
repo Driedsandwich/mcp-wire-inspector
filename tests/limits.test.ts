@@ -14,7 +14,8 @@ type Msg = Record<string, any>;
 
 afterEach(() => { vi.restoreAllMocks(); });
 
-const lenOf = (value: unknown): number => JSON.stringify(value).length;
+// Size is the length of the indented display text (the panel shows JSON.stringify(message, null, 2)).
+const lenOf = (value: unknown): number => JSON.stringify(value, null, 2).length;
 const put = (recorder: Recorder, direction: Direction, message: unknown, at?: number): Entry =>
   recorder.record(direction, message as JSONRPCMessage, at) as Entry;
 const all = (recorder: Recorder): Entry[] => recorder.entries() as Entry[];
@@ -591,9 +592,10 @@ describe('retention budget', () => {
 
   it('unit: one large entry evicts as many old entries as needed, not just one', () => {
     const recorder = createRecorder({ maxMessageBytes: 600, maxBytes: 1000 });
-    const small = lenOf(sized(shapes.notification, 90));
-    expect(small).toBe(90);
-    for (let i = 0; i < 10; i++) put(recorder, 'out', sized(shapes.notification, 90));
+    // 100 each (the indented envelope is 93): 10 × 100 + 600 = 1600, so six old entries must go.
+    const small = lenOf(sized(shapes.notification, 100));
+    expect(small).toBe(100);
+    for (let i = 0; i < 10; i++) put(recorder, 'out', sized(shapes.notification, 100));
     put(recorder, 'out', sized(shapes.notification, 600));
     expect(all(recorder).map((entry) => entry.seq)).toEqual([7, 8, 9, 10, 11]);
   });

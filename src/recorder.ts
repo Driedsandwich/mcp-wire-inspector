@@ -17,7 +17,7 @@ export interface WireEntry {
 }
 export interface RecorderOptions {
   limit?: number;
-  /** Largest message (compact JSON length in UTF-16 code units) stored in full. Default 1_048_576, capped by `maxBytes`. */
+  /** Largest message stored in full, measured as the length of its indented JSON text (`JSON.stringify(m, null, 2)`, UTF-16 code units). Default 1_048_576, capped by `maxBytes`. */
   maxMessageBytes?: number;
   /** Total size of retained messages, measured like `maxMessageBytes`. Default 4_194_304. */
   maxBytes?: number;
@@ -121,9 +121,9 @@ function redactSecrets(value: unknown): unknown {
 const MAX_ID_LENGTH = 256;
 const OMITTED_ERROR_TEXT = '[omitted: message larger than maxMessageBytes]';
 
-type SizeFrame = { value: object; keys: string[] | undefined; length: number; index: number; emitted: number };
+type SizeFrame = { value: object; keys: string[] | undefined; length: number; index: number; emitted: number; depth: number };
 
-/** Size of a leaf in compact JSON, or undefined when JSON.stringify would skip it. Strings are not scanned for escapes. */
+/** Size of a leaf in JSON text (same with or without indentation), or undefined when JSON.stringify would skip it. Strings are not scanned for escapes. */
 function leafSize(value: unknown): number | undefined {
   switch (typeof value) {
     case 'string': return value.length + 2;
@@ -137,7 +137,9 @@ function leafSize(value: unknown): number | undefined {
 
 /**
  * Walks a JSON-like value once, without serializing it, and stops as soon as the running total exceeds `cap`.
- * Escapes are not counted, so the result never exceeds the compact JSON length.
+ * Counts the length of the indented text, `JSON.stringify(value, null, 2)`: a non-empty container adds a line break and
+ * two spaces per depth level before each member and before its closing bracket; an object key costs `"key": `.
+ * Escapes are not counted, so the result never exceeds that length.
  * A value that reaches itself returns `cap + 1`.
  */
 function measureSize(root: unknown, cap: number): number {
@@ -150,9 +152,9 @@ function measureSize(root: unknown, cap: number): number {
   const enter = (value: object): void => {
     const isArray = Array.isArray(value);
     const keys = isArray ? undefined : Object.keys(value);
-    stack.push({ value, keys, length: isArray ? value.length : keys!.length, index: 0, emitted: 0 });
+    stack.push({ value, keys, length: isArray ? value.length : keys!.length, index: 0, emitted: 0, depth: stack.length });
     open.add(value);
-    total += 2;
+    total += 2; // The brackets; an empty container stays `[]` or `{}`.
   };
   enter(root as object);
   while (stack.length > 0 && total <= cap) {
@@ -168,11 +170,15 @@ function measureSize(root: unknown, cap: number): number {
       const key = frame.keys[frame.index++]!;
       item = (frame.value as Record<string, unknown>)[key];
       if (item === undefined || typeof item === 'function' || typeof item === 'symbol') continue;
-      keyCost = key.length + 3;
+      keyCost = key.length + 4;
     } else {
       item = (frame.value as unknown[])[frame.index++];
     }
-    total += (frame.emitted++ > 0 ? 1 : 0) + keyCost;
+    // Line break and indent before the member, a comma after the previous one, and on the first member the
+    // line break and indent before the closing bracket.
+    total += 1 + 2 * (frame.depth + 1) + keyCost;
+    if (frame.emitted++ > 0) total += 1;
+    else total += 1 + 2 * frame.depth;
     if (typeof item === 'object' && item !== null) {
       if (open.has(item)) return cap + 1;
       enter(item);

@@ -45,7 +45,7 @@ If copying or custom redaction throws during interception, that message is skipp
 
 Creates a bounded ring buffer. `limit` must be a positive safe integer. Retention is bounded both by entry count and by size:
 
-- `maxMessageBytes` (default `1048576`, or `maxBytes` if that is smaller) is the largest message stored in full. Size is the compact JSON length in UTF-16 code units, measured before copying or redaction and without serializing the message. A larger message is stored as a small placeholder built from its top-level fields only: `jsonrpc`, an `id` that is a number or a string of at most 256 characters, a `method` of at most 256 characters, an empty `result` for responses, or an `error` with the original numeric `code` and a fixed message. The entry then has `omitted: 'size'`. Placeholders still pair with their request.
+- `maxMessageBytes` (default `1048576`, or `maxBytes` if that is smaller) is the largest message stored in full. Size is the length in UTF-16 code units of the indented JSON text the panel displays (`JSON.stringify(message, null, 2)`), measured before copying or redaction and without serializing the message. A larger message is stored as a small placeholder built from its top-level fields only: `jsonrpc`, an `id` that is a number or a string of at most 256 characters, a `method` of at most 256 characters, an empty `result` for responses, or an `error` with the original numeric `code` and a fixed message. The entry then has `omitted: 'size'`. Placeholders still pair with their request.
 - `maxBytes` (default `4194304`) is the total size of retained messages. The oldest entries are evicted to stay within it; the newest entry is always kept.
 
 Both must be positive safe integers, and `maxBytes` must not be smaller than `maxMessageBytes`. Methods:
@@ -86,7 +86,7 @@ The summary covers retained entries only. Tool count is the size of the latest l
 
 Appends a panel and returns `{ unmount }`. The panel shows the summary, method substring and kind filters, expandable pretty-printed JSON, pairing and latency, error and elicitation flags, per-entry copy, and JSON download of all retained entries. It uses native buttons, labeled controls, `aria-expanded`, and a live status region. No fonts or network assets are fetched. Clipboard access requires browser support and a secure context; copy/export failures appear in the panel.
 
-Traffic updates coalesce into one queued microtask render per burst, keeping panel rendering off the synchronous send path. The initial render and filter controls remain immediate; recorder subscriptions still notify synchronously. Rendering is paced: when renders started in the last second have used 200 ms in total, the next traffic update is rendered once by a timer when that window frees up, and always shows the latest state. Entries stored as placeholders show an `Omitted` flag.
+Traffic updates coalesce into one queued microtask render per burst, keeping panel rendering off the synchronous send path. The initial render and filter controls remain immediate; recorder subscriptions still notify synchronously. Rendering is paced: when renders that finished in the last second have used 200 ms in total, the next traffic update is rendered once by a timer when that window frees up, and always shows the latest state. Entries stored as placeholders show an `Omitted` flag.
 
 `unmount()` unsubscribes and removes the panel; it preserves host content, recorder data, and transport state. Styles are inserted once per document and shared by mounted panels. The CSS prefix is `mcp-wire-inspector`. Override these custom properties on `.mcp-wire-inspector` (with your stylesheet after the injected style) or directly on the panel:
 
@@ -147,7 +147,7 @@ Extracted and generalized from the Protocol inspector of RoomLilt, built during 
 
 ## Changes since the hackathon submission
 
-- December 2026: retention is also bounded by size (`maxMessageBytes`, `maxBytes`, placeholders with `omitted: 'size'`), the default JWT-shaped string masking runs in linear time with unchanged output, and the DOM panel paces its renders. At submission time, retention was bounded by entry count only and every message was kept in full.
+- December 2026: retention is also bounded by size (`maxMessageBytes`, `maxBytes`, placeholders with `omitted: 'size'`), the default JWT-shaped string masking runs in linear time with unchanged output, and the DOM panel paces its renders. Sizes are counted as the indented text the panel displays, so deeply nested messages cannot expand far beyond the limits on screen. At submission time, retention was bounded by entry count only and every message was kept in full.
 
 ## License
 
