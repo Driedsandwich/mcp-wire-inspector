@@ -7,7 +7,7 @@ export interface InspectorOptions {
 }
 
 const prefix = 'mcp-wire-inspector';
-// Within any trailing window, completed renders may use at most this much time in total.
+// Renders that ended within the trailing window may use at most this much time in total.
 const RENDER_WINDOW_MS = 1000;
 const RENDER_BUDGET_MS = 200;
 let nextMountId = 0;
@@ -268,10 +268,10 @@ export function mountInspector(
     }
   }
 
-  // Each render is counted at its start time with its measured duration.
-  const renders: { start: number; duration: number }[] = [];
+  // Each render is counted from the moment it ends, with its measured duration.
+  const renders: { end: number; duration: number }[] = [];
   const dropExpired = (now: number): void => {
-    while (renders.length > 0 && now - renders[0]!.start >= RENDER_WINDOW_MS) renders.shift();
+    while (renders.length > 0 && now - renders[0]!.end >= RENDER_WINDOW_MS) renders.shift();
   };
   const timedRender = (): void => {
     if (!mounted) return;
@@ -281,14 +281,14 @@ export function mountInspector(
     } finally {
       const end = globalThis.performance.now();
       dropExpired(end);
-      renders.push({ start, duration: end - start });
+      renders.push({ end, duration: end - start });
     }
   };
-  /** Start time of the oldest render in the window when the budget is used up, otherwise undefined. */
+  /** End time of the oldest counted render when the budget is used up, otherwise undefined. */
   const exhaustedSince = (): number | undefined => {
     dropExpired(globalThis.performance.now());
     const used = renders.reduce((sum, item) => sum + item.duration, 0);
-    return used >= RENDER_BUDGET_MS ? renders[0]!.start : undefined;
+    return used >= RENDER_BUDGET_MS ? renders[0]!.end : undefined;
   };
 
   methodInput.addEventListener('input', timedRender);
