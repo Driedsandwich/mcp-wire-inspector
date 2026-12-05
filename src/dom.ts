@@ -7,6 +7,9 @@ export interface InspectorOptions {
 }
 
 const prefix = 'mcp-wire-inspector';
+// Within any trailing window, completed renders may use at most this much time in total.
+const RENDER_WINDOW_MS = 1000;
+const RENDER_BUDGET_MS = 200;
 let nextMountId = 0;
 
 function injectStyles(document: Document): void {
@@ -210,6 +213,12 @@ export function mountInspector(
         flag.textContent = 'Elicitation';
         rowHeading.appendChild(flag);
       }
+      if (entry.omitted === 'size') {
+        const flag = document.createElement('span');
+        flag.className = `${prefix}-flag`;
+        flag.textContent = 'Omitted';
+        rowHeading.appendChild(flag);
+      }
       row.appendChild(rowHeading);
       if (entry.pairSeq !== undefined) {
         const pair = document.createElement('span');
@@ -259,26 +268,62 @@ export function mountInspector(
     }
   }
 
-  methodInput.addEventListener('input', render);
-  kindSelect.addEventListener('change', render);
+  // Each render is counted at its start time with its measured duration.
+  const renders: { start: number; duration: number }[] = [];
+  const dropExpired = (now: number): void => {
+    while (renders.length > 0 && now - renders[0]!.start >= RENDER_WINDOW_MS) renders.shift();
+  };
+  const timedRender = (): void => {
+    if (!mounted) return;
+    const start = globalThis.performance.now();
+    try {
+      render();
+    } finally {
+      const end = globalThis.performance.now();
+      dropExpired(end);
+      renders.push({ start, duration: end - start });
+    }
+  };
+  /** Start time of the oldest render in the window when the budget is used up, otherwise undefined. */
+  const exhaustedSince = (): number | undefined => {
+    dropExpired(globalThis.performance.now());
+    const used = renders.reduce((sum, item) => sum + item.duration, 0);
+    return used >= RENDER_BUDGET_MS ? renders[0]!.start : undefined;
+  };
+
+  methodInput.addEventListener('input', timedRender);
+  kindSelect.addEventListener('change', timedRender);
   exportButton.addEventListener('click', exportAll);
   let renderScheduled = false;
+  let renderTimer: ReturnType<typeof setTimeout> | undefined;
   const unsubscribe = recorder.subscribe(() => {
-    if (renderScheduled || !mounted) return;
+    if (renderScheduled || renderTimer !== undefined || !mounted) return;
+    const exhausted = exhaustedSince();
+    if (exhausted !== undefined) {
+      // One trailing render shows the latest state once the oldest counted render leaves the window.
+      const delay = Math.max(0, exhausted + RENDER_WINDOW_MS - globalThis.performance.now());
+      renderTimer = globalThis.setTimeout(() => {
+        renderTimer = undefined;
+        timedRender();
+      }, delay);
+      return;
+    }
     renderScheduled = true;
     queueMicrotask(() => {
       renderScheduled = false;
-      render();
+      timedRender();
     });
   });
-  render();
+  timedRender();
   return {
     unmount() {
       if (!mounted) return;
       mounted = false;
       unsubscribe();
-      methodInput.removeEventListener('input', render);
-      kindSelect.removeEventListener('change', render);
+      if (renderTimer !== undefined) globalThis.clearTimeout(renderTimer);
+      renderTimer = undefined;
+      methodInput.removeEventListener('input', timedRender);
+      kindSelect.removeEventListener('change', timedRender);
       exportButton.removeEventListener('click', exportAll);
       for (const download of downloads.values()) {
         document.defaultView?.clearTimeout(download.timer);
