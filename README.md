@@ -41,9 +41,14 @@ The return value and errors of `send`, its options, callback arguments, and call
 
 If copying or custom redaction throws during interception, that message is skipped so inspection does not break the connection. Listener exceptions are isolated. Direct `recorder.record()` calls propagate copying and redaction failures.
 
-### `createRecorder({ limit = 500, redact? } = {})`
+### `createRecorder({ limit = 500, maxMessageBytes, maxBytes = 4194304, redact? } = {})`
 
-Creates a bounded ring buffer. `limit` must be a positive safe integer. Methods:
+Creates a bounded ring buffer. `limit` must be a positive safe integer. Retention is bounded both by entry count and by size:
+
+- `maxMessageBytes` (default `1048576`, or `maxBytes` if that is smaller) is the largest message stored in full. Size is the compact JSON length in UTF-16 code units, measured before copying or redaction and without serializing the message. A larger message is stored as a small placeholder built from its top-level fields only: `jsonrpc`, an `id` that is a number or a string of at most 256 characters, a `method` of at most 256 characters, an empty `result` for responses, or an `error` with the original numeric `code` and a fixed message. The entry then has `omitted: 'size'`. Placeholders still pair with their request.
+- `maxBytes` (default `4194304`) is the total size of retained messages. The oldest entries are evicted to stay within it; the newest entry is always kept.
+
+Both must be positive safe integers, and `maxBytes` must not be smaller than `maxMessageBytes`. Methods:
 
 | Method | Result |
 | --- | --- |
@@ -81,7 +86,7 @@ The summary covers retained entries only. Tool count is the size of the latest l
 
 Appends a panel and returns `{ unmount }`. The panel shows the summary, method substring and kind filters, expandable pretty-printed JSON, pairing and latency, error and elicitation flags, per-entry copy, and JSON download of all retained entries. It uses native buttons, labeled controls, `aria-expanded`, and a live status region. No fonts or network assets are fetched. Clipboard access requires browser support and a secure context; copy/export failures appear in the panel.
 
-Traffic updates coalesce into one queued microtask render per burst, keeping panel rendering off the synchronous send path. The initial render and filter controls remain immediate; recorder subscriptions still notify synchronously.
+Traffic updates coalesce into one queued microtask render per burst, keeping panel rendering off the synchronous send path. The initial render and filter controls remain immediate; recorder subscriptions still notify synchronously. Rendering is paced: when renders started in the last second have used 200 ms in total, the next traffic update is rendered once by a timer when that window frees up, and always shows the latest state. Entries stored as placeholders show an `Omitted` flag.
 
 `unmount()` unsubscribes and removes the panel; it preserves host content, recorder data, and transport state. Styles are inserted once per document and shared by mounted panels. The CSS prefix is `mcp-wire-inspector`. Override these custom properties on `.mcp-wire-inspector` (with your stylesheet after the injected style) or directly on the panel:
 
@@ -121,8 +126,8 @@ The MCP server must allow the page's Origin through CORS, including required MCP
 - Records JSON-RPC messages, not raw HTTP headers, authentication metadata, SSE framing, or network-level failures. An outgoing record is a send attempt, not proof of delivery. JSON-RPC batch arrays are outside the SDK `Transport` message contract.
 - Redaction is best-effort. Known secret keys, header pairs, Bearer/JWT strings, header lines and common key prefixes are masked as described above, with `progressToken` and `maxTokens` exempt from key-based masking. Unrecognized, encoded or fragmented secrets can remain, and pattern matches can hide harmless values. Review exports before sharing. Custom hooks are synchronous and can change the default-redacted copy.
 - History and summaries are in memory and limited to the retained window. Reusing an outstanding ID in the same direction is ambiguous; pairing uses the latest unmatched retained request. Inspecting the same transport twice concurrently is rejected.
-- Retention is bounded by entry count, not message size. Large messages (for example base64 blobs) are kept in full until they leave the window, subject to redaction.
-- The DOM panel rebuilds its bounded list on updates; it is intended for debugging and demonstrations rather than high-throughput telemetry. A restrictive Content Security Policy may block injected inline styles.
+- Retention is bounded by entry count and size. Messages above `maxMessageBytes` (for example large base64 blobs) are kept only as placeholders without their content; raise the limit to inspect them in full.
+- The DOM panel rebuilds its bounded list on updates, within the render pacing described above; it is intended for debugging and demonstrations rather than high-throughput telemetry. A restrictive Content Security Policy may block injected inline styles.
 - Tests use SDK `1.32.1`. The entire peer version range and every transport implementation have not been individually tested.
 
 ## Development and testing
@@ -134,11 +139,15 @@ npm test
 npm pack --dry-run
 ```
 
-`npm run build` emits `dist/*.js` and declarations; `npm run build:example` builds the browser example. Vitest unit tests cover recording, redaction, pairing, summaries and transport restoration. Integration tests use the real SDK with an ephemeral HTTP server bound to `127.0.0.1` and an in-memory pair, including a client-handled elicitation round trip. DOM tests use happy-dom. No paid API is required. The package allowlist includes only `dist`, README, LICENSE, and `package.json`.
+`npm run build` emits `dist/*.js` and declarations; `npm run build:example` builds the browser example. Vitest unit tests cover recording, redaction, pairing, summaries, size limits, render pacing and transport restoration. Integration tests use the real SDK with an ephemeral HTTP server bound to `127.0.0.1` and an in-memory pair, including a client-handled elicitation round trip. DOM tests use happy-dom. No paid API is required. The package allowlist includes only `dist`, README, LICENSE, and `package.json`.
 
 ## Origin
 
 Extracted and generalized from the Protocol inspector of RoomLilt, built during the Build, Ship, Shape hackathon in October 2026.
+
+## Changes since the hackathon submission
+
+- December 2026: retention is also bounded by size (`maxMessageBytes`, `maxBytes`, placeholders with `omitted: 'size'`), the default JWT-shaped string masking runs in linear time with unchanged output, and the DOM panel paces its renders. At submission time, retention was bounded by entry count only and every message was kept in full.
 
 ## License
 

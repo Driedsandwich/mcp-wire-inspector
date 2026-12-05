@@ -12,9 +12,15 @@ export interface WireEntry {
   id?: string | number;
   pairSeq?: number;
   latencyMs?: number;
+  /** Set when the message exceeded `maxMessageBytes` and only a small placeholder is stored. */
+  omitted?: 'size';
 }
 export interface RecorderOptions {
   limit?: number;
+  /** Largest message (compact JSON length in UTF-16 code units) stored in full. Default 1_048_576, capped by `maxBytes`. */
+  maxMessageBytes?: number;
+  /** Total size of retained messages, measured like `maxMessageBytes`. Default 4_194_304. */
+  maxBytes?: number;
   /** Runs on a detached, default-redacted message. Return the message to store. */
   redact?: (message: JSONRPCMessage) => JSONRPCMessage;
 }
@@ -37,12 +43,58 @@ function isSecretKey(key: string): boolean {
   return /authorization|token|apikey|password|cookie|secret|credential|passwd|privatekey|bearer/.test(normalized);
 }
 
+const isTokenChar = (code: number): boolean =>
+  (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95 || code === 45;
+const isWordChar = (code: number): boolean => code !== 45 && isTokenChar(code);
+
+/** Index just past the run of `[A-Za-z0-9_-]` starting at `from`. */
+function tokenRunEnd(text: string, from: number): number {
+  let end = from;
+  while (end < text.length && isTokenChar(text.charCodeAt(end))) end++;
+  return end;
+}
+
+/**
+ * Linear-time equivalent of
+ * /\beyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+(?![A-Za-z0-9_-])/g.
+ * Each run is greedy and `.` is not a token character, so a start has one possible match, and
+ * every start inside the same run ends its first run at the same index and shares the outcome.
+ */
+function redactJwtLike(text: string): string {
+  let pos = text.indexOf('eyJ');
+  if (pos === -1) return text;
+  let out = '';
+  let copied = 0;
+  while (pos !== -1) {
+    if (pos > 0 && isWordChar(text.charCodeAt(pos - 1))) {
+      pos = text.indexOf('eyJ', pos + 1);
+      continue;
+    }
+    const first = tokenRunEnd(text, pos + 3);
+    let end = -1;
+    if (text.charCodeAt(first) === 46) {
+      const second = tokenRunEnd(text, first + 1);
+      if (second > first + 1 && text.charCodeAt(second) === 46) {
+        const third = tokenRunEnd(text, second + 1);
+        if (third > second + 1) end = third;
+      }
+    }
+    if (end === -1) {
+      pos = text.indexOf('eyJ', first);
+      continue;
+    }
+    out += text.slice(copied, pos) + '[REDACTED]';
+    copied = end;
+    pos = text.indexOf('eyJ', end);
+  }
+  return out + text.slice(copied);
+}
+
 function redactText(text: string): string {
   // Mask whole header values before narrower patterns to avoid leaving token fragments.
-  return text
+  return redactJwtLike(text
     .replace(/(\b(?:authorization|(?:set-)?cookie)[ \t]*:[ \t]*)(Bearer[ \t]+)?[^\r\n]+/gi, '$1$2[REDACTED]')
-    .replace(/(\bBearer[ \t]+)[A-Za-z0-9_~+/-](?:[A-Za-z0-9._~+/-]*[A-Za-z0-9_~+/-])?=*/gi, '$1[REDACTED]')
-    .replace(/\beyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+(?![A-Za-z0-9_-])/g, '[REDACTED]')
+    .replace(/(\bBearer[ \t]+)[A-Za-z0-9_~+/-](?:[A-Za-z0-9._~+/-]*[A-Za-z0-9_~+/-])?=*/gi, '$1[REDACTED]'))
     .replace(/\b(?:(?:sk-|ghp_|github_pat_)[A-Za-z0-9_-]{8,}|AKIA[A-Z0-9]{16})(?![A-Za-z0-9_-])/g, '[REDACTED]');
 }
 
@@ -66,18 +118,119 @@ function redactSecrets(value: unknown): unknown {
   return value;
 }
 
+const MAX_ID_LENGTH = 256;
+const OMITTED_ERROR_TEXT = '[omitted: message larger than maxMessageBytes]';
+
+type SizeFrame = { value: object; keys: string[] | undefined; length: number; index: number; emitted: number };
+
+/** Size of a leaf in compact JSON, or undefined when JSON.stringify would skip it. Strings are not scanned for escapes. */
+function leafSize(value: unknown): number | undefined {
+  switch (typeof value) {
+    case 'string': return value.length + 2;
+    case 'number': return Number.isFinite(value) ? String(value).length : 4;
+    case 'boolean': return value ? 4 : 5;
+    case 'bigint': return String(value).length;
+    case 'object': return value === null ? 4 : undefined;
+    default: return undefined;
+  }
+}
+
+/**
+ * Walks a JSON-like value once, without serializing it, and stops as soon as the running total exceeds `cap`.
+ * Escapes are not counted, so the result never exceeds the compact JSON length.
+ * A value that reaches itself returns `cap + 1`.
+ */
+function measureSize(root: unknown, cap: number): number {
+  const rootLeaf = leafSize(root);
+  if (rootLeaf !== undefined) return rootLeaf;
+  if (typeof root !== 'object') return 0;
+  const stack: SizeFrame[] = [];
+  const open = new Set<object>();
+  let total = 0;
+  const enter = (value: object): void => {
+    const isArray = Array.isArray(value);
+    const keys = isArray ? undefined : Object.keys(value);
+    stack.push({ value, keys, length: isArray ? value.length : keys!.length, index: 0, emitted: 0 });
+    open.add(value);
+    total += 2;
+  };
+  enter(root as object);
+  while (stack.length > 0 && total <= cap) {
+    const frame = stack[stack.length - 1]!;
+    if (frame.index >= frame.length) {
+      open.delete(frame.value);
+      stack.pop();
+      continue;
+    }
+    let item: unknown;
+    let keyCost = 0;
+    if (frame.keys) {
+      const key = frame.keys[frame.index++]!;
+      item = (frame.value as Record<string, unknown>)[key];
+      if (item === undefined || typeof item === 'function' || typeof item === 'symbol') continue;
+      keyCost = key.length + 3;
+    } else {
+      item = (frame.value as unknown[])[frame.index++];
+    }
+    total += (frame.emitted++ > 0 ? 1 : 0) + keyCost;
+    if (typeof item === 'object' && item !== null) {
+      if (open.has(item)) return cap + 1;
+      enter(item);
+    } else {
+      total += leafSize(item) ?? 4;
+    }
+  }
+  return total;
+}
+
+const isPairableId = (id: unknown): id is string | number =>
+  typeof id === 'number' || (typeof id === 'string' && id.length <= MAX_ID_LENGTH);
+
+/** Small stand-in for a message above the size limit; built from top-level fields only. */
+function placeholderFor(message: JSONRPCMessage, kind: EntryKind): JSONRPCMessage {
+  const source = message as unknown as Record<string, unknown>;
+  const placeholder: Record<string, unknown> = { jsonrpc: '2.0' };
+  if (isPairableId(source.id)) placeholder.id = source.id;
+  if (kind === 'request' || kind === 'notification') {
+    if (typeof source.method === 'string' && source.method.length <= MAX_ID_LENGTH) placeholder.method = source.method;
+  } else if (kind === 'response') {
+    placeholder.result = {};
+  } else {
+    const error = source.error;
+    const code = typeof error === 'object' && error !== null ? (error as Record<string, unknown>).code : undefined;
+    placeholder.error = { code: Number.isSafeInteger(code) ? code : 0, message: OMITTED_ERROR_TEXT };
+  }
+  return placeholder as unknown as JSONRPCMessage;
+}
+
 /** Records JSON-RPC messages; snapshots and custom hooks never receive live traffic. */
 export function createRecorder(options: RecorderOptions = {}): Recorder {
   const limit = options.limit ?? 500;
   if (!Number.isSafeInteger(limit) || limit < 1) throw new RangeError('limit must be a positive safe integer');
+  const maxBytes = options.maxBytes ?? 4_194_304;
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) throw new RangeError('maxBytes must be a positive safe integer');
+  const maxMessageBytes = options.maxMessageBytes ?? Math.min(1_048_576, maxBytes);
+  if (!Number.isSafeInteger(maxMessageBytes) || maxMessageBytes < 1) {
+    throw new RangeError('maxMessageBytes must be a positive safe integer');
+  }
+  if (maxBytes < maxMessageBytes) throw new RangeError('maxBytes must not be smaller than maxMessageBytes');
   const buffer: (WireEntry | undefined)[] = new Array(limit);
   let head = 0;
   let size = 0;
+  let totalBytes = 0;
   let sequence = 0;
   const listeners = new Set<() => void>();
   // Raw IDs are private and retained only while their entries are reachable.
   const pairingIds = new WeakMap<WireEntry, string | number>();
+  const retainedBytes = new WeakMap<WireEntry, number>();
   const retained = (): WireEntry[] => Array.from({ length: size }, (_, i) => buffer[(head + i) % limit]!);
+  const evictOldest = (): void => {
+    const oldest = buffer[head]!;
+    totalBytes -= retainedBytes.get(oldest) ?? 0;
+    buffer[head] = undefined;
+    head = (head + 1) % limit;
+    size--;
+  };
   const notify = () => {
     for (const listener of [...listeners]) {
       // Observer failures must not interfere with the transport or other listeners.
@@ -89,17 +242,21 @@ export function createRecorder(options: RecorderOptions = {}): Recorder {
     record(direction, message, at = Date.now()) {
       const kind = classify(message);
       const rawId = 'id' in message ? message.id : undefined;
-      let snapshot = redactSecrets(structuredClone(message)) as JSONRPCMessage;
+      const pairingId = isPairableId(rawId) ? rawId : undefined;
+      // Measure before copying so a large or cyclic message is never cloned or scanned.
+      const omitted = measureSize(message, maxMessageBytes) > maxMessageBytes;
+      let snapshot = redactSecrets(omitted ? placeholderFor(message, kind) : structuredClone(message)) as JSONRPCMessage;
       if (options.redact) snapshot = structuredClone(options.redact(snapshot));
       const id = 'id' in snapshot ? snapshot.id : undefined;
       const method = 'method' in snapshot ? snapshot.method : undefined;
       const entry: WireEntry = { seq: ++sequence, direction, at, message: snapshot, kind };
       if (id !== undefined) entry.id = id;
       if (method !== undefined) entry.method = method;
-      if (rawId !== undefined) pairingIds.set(entry, rawId);
-      if ((kind === 'response' || kind === 'error') && rawId !== undefined) {
+      if (omitted) entry.omitted = 'size';
+      if (pairingId !== undefined) pairingIds.set(entry, pairingId);
+      if ((kind === 'response' || kind === 'error') && pairingId !== undefined) {
         const request = retained().reverse().find(candidate => candidate.kind === 'request'
-          && candidate.direction !== direction && pairingIds.get(candidate) === rawId && candidate.pairSeq === undefined);
+          && candidate.direction !== direction && pairingIds.get(candidate) === pairingId && candidate.pairSeq === undefined);
         if (request) {
           entry.method = request.method;
           entry.pairSeq = request.seq;
@@ -108,13 +265,14 @@ export function createRecorder(options: RecorderOptions = {}): Recorder {
           request.latencyMs = entry.latencyMs;
         }
       }
-      if (size === limit) {
-        buffer[head] = entry;
-        head = (head + 1) % limit;
-      } else {
-        buffer[(head + size) % limit] = entry;
-        size++;
-      }
+      if (size === limit) evictOldest();
+      buffer[(head + size) % limit] = entry;
+      size++;
+      const entryBytes = measureSize(snapshot, maxBytes);
+      retainedBytes.set(entry, entryBytes);
+      totalBytes += entryBytes;
+      // Keep at least the newest entry even when it alone exceeds the retention budget.
+      while (totalBytes > maxBytes && size > 1) evictOldest();
       const result = structuredClone(entry);
       notify();
       return result;
@@ -129,6 +287,7 @@ export function createRecorder(options: RecorderOptions = {}): Recorder {
       buffer.fill(undefined);
       head = 0;
       size = 0;
+      totalBytes = 0;
       notify();
     },
   };
