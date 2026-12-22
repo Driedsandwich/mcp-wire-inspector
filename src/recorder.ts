@@ -19,7 +19,7 @@ export interface RecorderOptions {
   limit?: number;
   /** Largest message stored in full, measured as the length of its indented JSON text (`JSON.stringify(m, null, 2)`, UTF-16 code units). Default 1_048_576, capped by `maxBytes`. */
   maxMessageBytes?: number;
-  /** Total size of retained messages, measured like `maxMessageBytes`. Default 4_194_304. */
+  /** Total size of retained messages and private string IDs that differ from the stored IDs. Default 4_194_304. */
   maxBytes?: number;
   /** Runs on a detached, default-redacted message. Return the message to store. */
   redact?: (message: JSONRPCMessage) => JSONRPCMessage;
@@ -123,10 +123,28 @@ const OMITTED_ERROR_TEXT = '[omitted: message larger than maxMessageBytes]';
 
 type SizeFrame = { value: object; keys: string[] | undefined; length: number; index: number; emitted: number; depth: number };
 
-/** Size of a leaf in JSON text (same with or without indentation), or undefined when JSON.stringify would skip it. Strings are not scanned for escapes. */
-function leafSize(value: unknown): number | undefined {
+/** Length of a quoted JSON string, stopping once it exceeds the remaining budget. */
+function stringSize(value: string, cap: number): number {
+  let size = value.length + 2;
+  for (let i = 0; i < value.length && size <= cap; i++) {
+    const code = value.charCodeAt(i);
+    if (code === 0x22 || code === 0x5c) {
+      size++;
+    } else if (code < 0x20) {
+      size += code === 8 || code === 9 || code === 10 || code === 12 || code === 13 ? 1 : 5;
+    } else if (code >= 0xd800 && code <= 0xdfff) {
+      const next = value.charCodeAt(i + 1);
+      if (code <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) i++;
+      else size += 5;
+    }
+  }
+  return size;
+}
+
+/** Size of a leaf in JSON text, or undefined when JSON.stringify would skip it. */
+function leafSize(value: unknown, cap: number): number | undefined {
   switch (typeof value) {
-    case 'string': return value.length + 2;
+    case 'string': return stringSize(value, cap);
     case 'number': return Number.isFinite(value) ? String(value).length : 4;
     case 'boolean': return value ? 4 : 5;
     case 'bigint': return String(value).length;
@@ -139,11 +157,10 @@ function leafSize(value: unknown): number | undefined {
  * Walks a JSON-like value once, without serializing it, and stops as soon as the running total exceeds `cap`.
  * Counts the length of the indented text, `JSON.stringify(value, null, 2)`: a non-empty container adds a line break and
  * two spaces per depth level before each member and before its closing bracket; an object key costs `"key": `.
- * Escapes are not counted, so the result never exceeds that length.
  * A value that reaches itself returns `cap + 1`.
  */
 function measureSize(root: unknown, cap: number): number {
-  const rootLeaf = leafSize(root);
+  const rootLeaf = leafSize(root, cap);
   if (rootLeaf !== undefined) return rootLeaf;
   if (typeof root !== 'object') return 0;
   const stack: SizeFrame[] = [];
@@ -165,38 +182,44 @@ function measureSize(root: unknown, cap: number): number {
       continue;
     }
     let item: unknown;
-    let keyCost = 0;
+    let key: string | undefined;
     if (frame.keys) {
-      const key = frame.keys[frame.index++]!;
+      key = frame.keys[frame.index++]!;
       item = (frame.value as Record<string, unknown>)[key];
       if (item === undefined || typeof item === 'function' || typeof item === 'symbol') continue;
-      keyCost = key.length + 4;
     } else {
       item = (frame.value as unknown[])[frame.index++];
     }
     // Line break and indent before the member, a comma after the previous one, and on the first member the
     // line break and indent before the closing bracket.
-    total += 1 + 2 * (frame.depth + 1) + keyCost;
+    total += 1 + 2 * (frame.depth + 1);
     if (frame.emitted++ > 0) total += 1;
     else total += 1 + 2 * frame.depth;
+    if (key !== undefined) {
+      total += 2; // Colon and space after the key.
+      total += stringSize(key, cap - total);
+    }
+    if (total > cap) break;
     if (typeof item === 'object' && item !== null) {
       if (open.has(item)) return cap + 1;
       enter(item);
     } else {
-      total += leafSize(item) ?? 4;
+      total += leafSize(item, cap - total) ?? 4;
     }
   }
   return total;
 }
 
 const isPairableId = (id: unknown): id is string | number =>
-  typeof id === 'number' || (typeof id === 'string' && id.length <= MAX_ID_LENGTH);
+  typeof id === 'number' || typeof id === 'string';
 
 /** Small stand-in for a message above the size limit; built from top-level fields only. */
 function placeholderFor(message: JSONRPCMessage, kind: EntryKind): JSONRPCMessage {
   const source = message as unknown as Record<string, unknown>;
   const placeholder: Record<string, unknown> = { jsonrpc: '2.0' };
-  if (isPairableId(source.id)) placeholder.id = source.id;
+  if (isPairableId(source.id) && (typeof source.id === 'number' || source.id.length <= MAX_ID_LENGTH)) {
+    placeholder.id = source.id;
+  }
   if (kind === 'request' || kind === 'notification') {
     if (typeof source.method === 'string' && source.method.length <= MAX_ID_LENGTH) placeholder.method = source.method;
   } else if (kind === 'response') {
@@ -247,11 +270,12 @@ export function createRecorder(options: RecorderOptions = {}): Recorder {
   return {
     record(direction, message, at = Date.now()) {
       const kind = classify(message);
-      const rawId = 'id' in message ? message.id : undefined;
-      const pairingId = isPairableId(rawId) ? rawId : undefined;
-      // Measure before copying so a large or cyclic message is never cloned or scanned.
+      // Bound the work on large or cyclic messages before copying and redacting.
       const omitted = measureSize(message, maxMessageBytes) > maxMessageBytes;
-      let snapshot = redactSecrets(omitted ? placeholderFor(message, kind) : structuredClone(message)) as JSONRPCMessage;
+      const copy = omitted ? placeholderFor(message, kind) : structuredClone(message);
+      const rawId = 'id' in copy ? copy.id : undefined;
+      const pairingId = isPairableId(rawId) ? rawId : undefined;
+      let snapshot = redactSecrets(copy) as JSONRPCMessage;
       if (options.redact) snapshot = structuredClone(options.redact(snapshot));
       const id = 'id' in snapshot ? snapshot.id : undefined;
       const method = 'method' in snapshot ? snapshot.method : undefined;
@@ -274,7 +298,10 @@ export function createRecorder(options: RecorderOptions = {}): Recorder {
       if (size === limit) evictOldest();
       buffer[(head + size) % limit] = entry;
       size++;
-      const entryBytes = measureSize(snapshot, maxBytes);
+      let entryBytes = measureSize(snapshot, maxBytes);
+      if (typeof pairingId === 'string' && pairingId !== id) {
+        entryBytes += stringSize(pairingId, maxBytes - entryBytes);
+      }
       retainedBytes.set(entry, entryBytes);
       totalBytes += entryBytes;
       // Keep at least the newest entry even when it alone exceeds the retention budget.

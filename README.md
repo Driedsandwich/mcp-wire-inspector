@@ -46,7 +46,7 @@ If copying or custom redaction throws during interception, that message is skipp
 Creates a bounded ring buffer. `limit` must be a positive safe integer. Retention is bounded both by entry count and by size:
 
 - `maxMessageBytes` (default `1048576`, or `maxBytes` if that is smaller) is the largest message stored in full. Size is the length in UTF-16 code units of the indented JSON text the panel displays (`JSON.stringify(message, null, 2)`), measured before copying or redaction and without serializing the message. A larger message is stored as a small placeholder built from its top-level fields only: `jsonrpc`, an `id` that is a number or a string of at most 256 characters, a `method` of at most 256 characters, an empty `result` for responses, or an `error` with the original numeric `code` and a fixed message. The entry then has `omitted: 'size'`. Placeholders still pair with their request.
-- `maxBytes` (default `4194304`) is the total size of retained messages. The oldest entries are evicted to stay within it; the newest entry is always kept.
+- `maxBytes` (default `4194304`) is the total size of retained messages, including the JSON length of each private string ID that differs from its stored ID. The oldest entries are evicted to stay within it; the newest entry is always kept.
 
 Both must be positive safe integers, and `maxBytes` must not be smaller than `maxMessageBytes`. Methods:
 

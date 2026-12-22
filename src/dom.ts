@@ -182,17 +182,20 @@ export function mountInspector(
       toggle.className = `${prefix}-toggle`;
       const jsonId = `${prefix}-${mountId}-message-${entry.seq}`;
       toggle.setAttribute('aria-controls', jsonId);
-      toggle.setAttribute('aria-expanded', String(expanded.has(entry.seq)));
       toggle.textContent = `#${entry.seq} ${entry.direction === 'out' ? 'OUT' : 'IN'} · ${entry.kind}${entry.method ? ` · ${entry.method}` : ''}${entry.id !== undefined ? ` · id ${entry.id}` : ''}`;
       const json = document.createElement('pre');
       json.id = jsonId;
-      json.hidden = !expanded.has(entry.seq);
-      json.textContent = JSON.stringify(entry.message, null, 2);
+      const updateJson = (): void => {
+        const open = expanded.has(entry.seq);
+        json.hidden = !open;
+        toggle.setAttribute('aria-expanded', String(open));
+        json.textContent = open ? JSON.stringify(entry.message, null, 2) : '';
+      };
+      updateJson();
       toggle.addEventListener('click', () => {
         if (expanded.has(entry.seq)) expanded.delete(entry.seq);
         else expanded.add(entry.seq);
-        json.hidden = !expanded.has(entry.seq);
-        toggle.setAttribute('aria-expanded', String(!json.hidden));
+        updateJson();
       });
       const copy = document.createElement('button');
       copy.type = 'button';
@@ -284,35 +287,29 @@ export function mountInspector(
       renders.push({ end, duration: end - start });
     }
   };
-  /** End time of the oldest counted render when the budget is used up, otherwise undefined. */
-  const exhaustedSince = (): number | undefined => {
-    dropExpired(globalThis.performance.now());
-    const used = renders.reduce((sum, item) => sum + item.duration, 0);
-    return used >= RENDER_BUDGET_MS ? renders[0]!.end : undefined;
-  };
-
   methodInput.addEventListener('input', timedRender);
   kindSelect.addEventListener('change', timedRender);
   exportButton.addEventListener('click', exportAll);
   let renderScheduled = false;
   let renderTimer: ReturnType<typeof setTimeout> | undefined;
+  function deferIfExhausted(): boolean {
+    const now = globalThis.performance.now();
+    dropExpired(now);
+    const used = renders.reduce((sum, item) => sum + item.duration, 0);
+    if (used < RENDER_BUDGET_MS) return false;
+    const delay = Math.ceil(RENDER_WINDOW_MS - (now - renders[0]!.end));
+    renderTimer = globalThis.setTimeout(runScheduledRender, delay);
+    return true;
+  }
+  function runScheduledRender(): void {
+    renderScheduled = false;
+    renderTimer = undefined;
+    if (mounted && !deferIfExhausted()) timedRender();
+  }
   const unsubscribe = recorder.subscribe(() => {
-    if (renderScheduled || renderTimer !== undefined || !mounted) return;
-    const exhausted = exhaustedSince();
-    if (exhausted !== undefined) {
-      // One trailing render shows the latest state once the oldest counted render leaves the window.
-      const delay = Math.max(0, exhausted + RENDER_WINDOW_MS - globalThis.performance.now());
-      renderTimer = globalThis.setTimeout(() => {
-        renderTimer = undefined;
-        timedRender();
-      }, delay);
-      return;
-    }
+    if (!mounted || renderScheduled || renderTimer !== undefined || deferIfExhausted()) return;
     renderScheduled = true;
-    queueMicrotask(() => {
-      renderScheduled = false;
-      timedRender();
-    });
+    queueMicrotask(runScheduledRender);
   });
   timedRender();
   return {

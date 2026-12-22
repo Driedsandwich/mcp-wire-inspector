@@ -439,7 +439,7 @@ describe('pairing with size limits', () => {
     expect(request?.pairSeq).toBe(response?.seq);
   });
 
-  it('unit: a 257-character string id is recorded but never paired', () => {
+  it('unit: whole messages pair a 257-character string id and report elapsed time', () => {
     const recorder = rec(1000);
     const id = 'i'.repeat(257);
     put(recorder, 'out', { jsonrpc: '2.0', id, method: 'm' }, 1);
@@ -447,8 +447,9 @@ describe('pairing with size limits', () => {
     const entries = all(recorder);
     expect(entries).toHaveLength(2);
     expect(entries[0]?.id).toBe(id);
-    expect(entries.map((entry) => entry.pairSeq)).toEqual([undefined, undefined]);
-    expect(entries.map((entry) => entry.latencyMs)).toEqual([undefined, undefined]);
+    expect(entries.map((entry) => entry.omitted)).toEqual([undefined, undefined]);
+    expect(entries.map((entry) => entry.pairSeq)).toEqual([2, 1]);
+    expect(entries.map((entry) => entry.latencyMs)).toEqual([1, 1]);
   });
 
   it('unit: a 257-character id on large messages is recorded but never paired', () => {
@@ -578,6 +579,23 @@ describe('measuring before copying', () => {
 // 6. Byte budget
 // ---------------------------------------------------------------------------
 describe('retention budget', () => {
+  it('unit: private long ids count toward the retention budget after redaction', () => {
+    const recorder = createRecorder({ maxMessageBytes: 500, maxBytes: 850, redact(message) {
+      if ('id' in message) message.id = '[MASKED]';
+      return message;
+    } });
+    const ids = ['a', 'b', 'c', 'd'].map((prefix) => prefix + 'i'.repeat(319));
+    for (const id of ids) {
+      const entry = recorder.record('out', { jsonrpc: '2.0', id, method: 'm' }, 10);
+      expect(entry.omitted).toBeUndefined();
+      expect(entry.id).toBe('[MASKED]');
+    }
+    expect(recorder.entries().map((entry) => entry.seq)).toEqual([3, 4]);
+    const response = recorder.record('in', { jsonrpc: '2.0', id: ids[3]!, result: {} }, 15);
+    expect(response).toMatchObject({ pairSeq: 4, latencyMs: 5 });
+    expect(recorder.entries().map((entry) => entry.seq)).toEqual([4, 5]);
+  });
+
   it('unit: a total exactly equal to maxBytes evicts nothing', () => {
     const recorder = createRecorder({ maxMessageBytes: 300, maxBytes: 900 });
     for (let i = 0; i < 3; i++) put(recorder, 'out', sized(shapes.notification, 300));
