@@ -80,6 +80,35 @@ describe('mountInspector', () => {
     expect(host.querySelector('pre')?.hidden).toBe(true);
   });
 
+  it('formats JSON only for open rows and preserves their text on updates', async () => {
+    vi.useFakeTimers({ toFake: ['performance'] });
+    const stringifyMessage = JSON.stringify;
+    const stringify = vi.spyOn(JSON, 'stringify');
+    const { host, recorder, panel } = fixture();
+    const formatted = () => stringify.mock.calls.filter(([, replacer, space]) => replacer === null && space === 2);
+    const first = recorder.entries()[0]!.message;
+    const expected = stringifyMessage(first, null, 2);
+    expect(formatted()).toEqual([]);
+
+    stringify.mockClear();
+    host.querySelector<HTMLButtonElement>('button[data-action="toggle"]')!.click();
+    expect(formatted().map(([value]) => value)).toEqual([first]);
+    expect(host.querySelector('pre')?.textContent).toBe(expected);
+
+    stringify.mockClear();
+    recorder.record('out', { jsonrpc: '2.0', method: 'notifications/initialized' });
+    await Promise.resolve();
+    expect(formatted().map(([value]) => value)).toEqual([first]);
+    expect(host.querySelector('pre')?.textContent).toBe(expected);
+    expect(host.querySelectorAll('pre:not([hidden])')).toHaveLength(1);
+
+    stringify.mockClear();
+    host.querySelector<HTMLButtonElement>('button[data-action="toggle"]')!.click();
+    expect(host.querySelectorAll('pre:not([hidden])')).toHaveLength(0);
+    expect(formatted()).toEqual([]);
+    panel.unmount();
+  });
+
   it('copies an entry as JSON and exports all recorded entries', async () => {
     vi.useFakeTimers();
     const { host, recorder } = fixture();
@@ -194,6 +223,7 @@ describe('mountInspector', () => {
     recorder.record('in', source);
     await Promise.resolve();
     const row = host.querySelector('li[data-seq="7"]')!;
+    row.querySelector<HTMLButtonElement>('button[data-action="toggle"]')!.click();
     expect(row.querySelector('pre')?.textContent).toContain('before Bearer [REDACTED] after');
     expect(host.textContent).not.toContain('fixture-sensitive-value');
     const writeText = vi.fn().mockResolvedValue(undefined);

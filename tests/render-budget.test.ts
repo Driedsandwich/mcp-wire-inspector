@@ -142,6 +142,7 @@ describe('Omitted flag', () => {
     document.body.appendChild(host);
     const entry = stubEntry(2, { omitted: 'size' });
     mountInspector(host, stubRecorder([entry]));
+    host.querySelector<HTMLButtonElement>('button[data-action="toggle"]')!.click();
     expect(host.querySelector('li pre')?.textContent).toBe(JSON.stringify(entry.message, null, 2));
   });
 
@@ -255,6 +256,35 @@ describe('render budget: exhausted', () => {
     expect(ctx.host.textContent).toContain('Messages: 0');
   });
 
+  it('unit: a pending timer waits again when the remaining renders still fill the budget', async () => {
+    const ctx = setup(120);
+    tick(ctx.recorder);
+    await flush();
+    tick(ctx.recorder);
+    await flush();
+    expect(vi.getTimerCount()).toBe(ctx.timersBefore + 1);
+
+    const select = ctx.host.querySelector('select')!;
+    select.value = 'notification';
+    select.dispatchEvent(new Event('change'));
+    expect(ctx.spy).toHaveBeenCalledTimes(3);
+
+    vi.advanceTimersToNextTimer();
+    expect(ctx.spy).toHaveBeenCalledTimes(3);
+    expect(vi.getTimerCount()).toBe(ctx.timersBefore + 1);
+    ctx.recorder.clear();
+    tick(ctx.recorder);
+    await flush();
+    expect(ctx.spy).toHaveBeenCalledTimes(3);
+    expect(vi.getTimerCount()).toBe(ctx.timersBefore + 1);
+
+    vi.advanceTimersToNextTimer();
+    expect(ctx.spy).toHaveBeenCalledTimes(4);
+    expect(ctx.rows()).toBe(1);
+    expect(ctx.host.textContent).toContain('Messages: 1');
+    expect(vi.getTimerCount()).toBe(ctx.timersBefore);
+  });
+
   it('unit: after the pending render ran, the next exhausted notification schedules a new pending render', async () => {
     const ctx = setup(250);
     tick(ctx.recorder);
@@ -297,6 +327,29 @@ describe('render budget: exhausted', () => {
 });
 
 describe('render budget: user-triggered renders', () => {
+  it('unit: a queued microtask waits for budget and then renders the latest messages', async () => {
+    const ctx = setup(120);
+    tick(ctx.recorder);
+    const input = ctx.host.querySelector('input')!;
+    input.value = 'notifications/';
+    input.dispatchEvent(new Event('input'));
+    expect(ctx.spy).toHaveBeenCalledTimes(2);
+    expect(ctx.rows()).toBe(1);
+
+    await flush();
+    expect(ctx.spy).toHaveBeenCalledTimes(2);
+    expect(vi.getTimerCount()).toBe(ctx.timersBefore + 1);
+    tick(ctx.recorder);
+    await flush();
+    expect(ctx.rows()).toBe(1);
+
+    vi.advanceTimersToNextTimer();
+    expect(ctx.spy).toHaveBeenCalledTimes(3);
+    expect(ctx.rows()).toBe(2);
+    expect(ctx.host.textContent).toContain('Messages: 3');
+    expect(vi.getTimerCount()).toBe(ctx.timersBefore);
+  });
+
   it('unit: the method filter renders immediately even when the budget is used up', async () => {
     const ctx = setup(60);
     await expectExhausted(ctx);
