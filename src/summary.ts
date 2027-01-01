@@ -35,7 +35,10 @@ export function summarize(entries: readonly WireEntry[]): TrafficSummary {
       if (result.serverInfo && typeof result.serverInfo === 'object') summary.serverInfo = structuredClone(result.serverInfo) as Implementation;
       if (result.capabilities && typeof result.capabilities === 'object') summary.capabilities = structuredClone(result.capabilities) as ServerCapabilities;
     }
-    if (method === 'tools/list' && entry.direction === 'in' && Array.isArray(result.tools)) summary.toolCount = result.tools.length;
+    if (method === 'tools/list' && entry.direction === 'in') {
+      if (Array.isArray(result.tools)) summary.toolCount = result.tools.length;
+      else if (entry.omitted === 'size') delete summary.toolCount;
+    }
     if (result.isError === true) summary.errorCount++;
   }
   summary.pending = pending.size;
