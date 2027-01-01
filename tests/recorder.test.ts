@@ -205,6 +205,21 @@ describe('recorder', () => {
     expect(summarize(recorder.entries()).pending).toBe(1);
   });
 
+  it('does not report the previous tool count when the latest list page is omitted', () => {
+    const recorder = createRecorder({ maxMessageBytes: 512 });
+    recorder.record('out', request(1, 'tools/list'));
+    recorder.record('in', { jsonrpc: '2.0', id: 1, result: { tools: [{ name: 'echo' }], nextCursor: 'next' } });
+    expect(summarize(recorder.entries()).toolCount).toBe(1);
+    recorder.record('out', { ...request(2, 'tools/list'), params: { cursor: 'next' } });
+    const tools = Array.from({ length: 20 }, (_, i) => ({ name: `lookup_${i}`, inputSchema: { type: 'object' } }));
+    const page = recorder.record('in', { jsonrpc: '2.0', id: 2, result: { tools } });
+    expect(page).toMatchObject({ omitted: 'size', pairSeq: 3, method: 'tools/list' });
+    expect(summarize(recorder.entries()).toolCount).toBeUndefined();
+    recorder.record('out', request(3, 'tools/list'));
+    recorder.record('in', { jsonrpc: '2.0', id: 3, result: { tools: [] } });
+    expect(summarize(recorder.entries()).toolCount).toBe(0);
+  });
+
   it('summarizes a recorded session, derives protocol from initialize result only', () => {
     const recorder = createRecorder();
     recorder.record('out', { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 'requested' } });
